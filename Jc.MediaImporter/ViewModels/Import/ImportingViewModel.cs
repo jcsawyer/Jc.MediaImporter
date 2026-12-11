@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -7,12 +9,16 @@ using System.Threading.Tasks;
 using System.Windows.Input;
 using Avalonia.Threading;
 using Jc.MediaImporter.Core;
+using Jc.MediaImporter.Helpers;
 using ReactiveUI;
 
 namespace Jc.MediaImporter.ViewModels.Import;
 
 public class ImportingViewModel : ViewModelBase
 {
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+
     private readonly ImportViewModel _import;
 
     private readonly IReadOnlyList<MediaFileViewModel> _photos;
@@ -31,18 +37,18 @@ public class ImportingViewModel : ViewModelBase
 
         RestartCommand = ReactiveCommand.Create(Restart);
 
-        Task.Run(Import);
+        Task.Run(ImportAsync);
     }
-    
+
     public ICommand RestartCommand { get; }
-    
+
     private bool _isSeedingDirectories = true;
     public bool IsSeedingDirectories
     {
         get => _isSeedingDirectories;
         set => this.RaiseAndSetIfChanged(ref _isSeedingDirectories, value);
     }
-    
+
     private bool _isImporting;
 
     public bool IsImporting
@@ -51,9 +57,9 @@ public class ImportingViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _isImporting, value);
     }
 
-    private MediaFileViewModel _currentFile;
+    private MediaFileViewModel? _currentFile;
 
-    public MediaFileViewModel CurrentFile
+    public MediaFileViewModel? CurrentFile
     {
         get => _currentFile;
         set => this.RaiseAndSetIfChanged(ref _currentFile, value);
@@ -75,83 +81,178 @@ public class ImportingViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _completedFiles, value);
     }
 
-    private void Import()
+    private sealed class TargetFolderState
+    {
+        private readonly object _lock = new();
+        private readonly HashSet<string> _existingFileNames;
+
+        public TargetFolderState(string directoryPath)
+        {
+            _existingFileNames = new HashSet<string>(PathComparer);
+            foreach (var existingFile in Directory.EnumerateFiles(directoryPath))
+            {
+                _existingFileNames.Add(Path.GetFileName(existingFile));
+            }
+        }
+
+        public string ReserveUniqueFileName(string baseName, string extension)
+        {
+            lock (_lock)
+            {
+                var candidate = $"{baseName}{extension}";
+                if (_existingFileNames.Add(candidate))
+                {
+                    return candidate;
+                }
+
+                var suffix = 1;
+                while (true)
+                {
+                    candidate = $"{baseName}_{suffix}{extension}";
+                    if (_existingFileNames.Add(candidate))
+                    {
+                        return candidate;
+                    }
+                    suffix++;
+                }
+            }
+        }
+    }
+
+    private async Task ImportAsync()
     {
         Dispatcher.UIThread.Post(() => IsSeedingDirectories = true);
 
-        void seedDirectories(string root, IEnumerable<IGrouping<string, MediaFileViewModel>> groupedFiles)
+        var photosRoot = SettingsViewModel.Instance.DefaultPhotosDirectory;
+        var videosRoot = SettingsViewModel.Instance.DefaultVideosDirectory;
+        var manageVm = ManageViewModel.Instance;
+
+        var workItems = new List<(MediaFileViewModel File, string TargetDir)>(_photos.Count + _videos.Count);
+        var targetFolders = new Dictionary<string, TargetFolderState>(PathComparer);
+
+        void PrepareItems(IReadOnlyList<MediaFileViewModel> items, string root)
         {
-            foreach (var group in groupedFiles)
+            if (string.IsNullOrWhiteSpace(root))
             {
-                Directory.CreateDirectory(Path.Combine(root, group.Key));
+                return;
+            }
+
+            foreach (var file in items)
+            {
+                var monthFolder = $"{file.Date.Year}-{file.Date.Month:00}";
+                var targetDir = Path.Combine(root, monthFolder);
+
+                if (!targetFolders.ContainsKey(targetDir))
+                {
+                    Directory.CreateDirectory(targetDir);
+                    targetFolders[targetDir] = new TargetFolderState(targetDir);
+                }
+
+                workItems.Add((file, targetDir));
             }
         }
 
-        var groupedPhotos = _photos.GroupBy(x => $"{x.Date.Year}-{x.Date.Month:00}");
-        seedDirectories(Path.Combine(SettingsViewModel.Instance.DefaultPhotosDirectory), groupedPhotos);
-        var groupedVideos = _videos.GroupBy(x => $"{x.Date.Year}-{x.Date.Month:00}");
-        seedDirectories(Path.Combine(SettingsViewModel.Instance.DefaultVideosDirectory), groupedVideos);
+        PrepareItems(_photos, photosRoot);
+        PrepareItems(_videos, videosRoot);
 
-        var groupedMedia = _photos.Concat(_videos).GroupBy(x => $"{x.Date.Year}-{x.Date.Month:00}");
-        Dispatcher.UIThread.Post(() => IsSeedingDirectories = false);
-
-        var totalItems = groupedMedia.Sum(x => x.Count());
-        Dispatcher.UIThread.Post(() => IsImporting = true);
-
-        foreach (var group in groupedMedia)
+        Dispatcher.UIThread.Post(() =>
         {
-            foreach (var file in group)
-            {
-                Dispatcher.UIThread.Post(() => CurrentFile = file);
-                var destination = file.Type switch
-                {
-                    MediaType.Photo => SettingsViewModel.Instance.DefaultPhotosDirectory,
-                    MediaType.Video => SettingsViewModel.Instance.DefaultVideosDirectory,
-                    _ => string.Empty,
-                };
+            TotalFiles = workItems.Count;
+            IsSeedingDirectories = false;
+            IsImporting = true;
+        });
 
-                if (string.IsNullOrWhiteSpace(destination))
+        var sourceDirsToCheck = new ConcurrentDictionary<string, byte>(PathComparer);
+        var completed = 0;
+        var lastProgressTicks = 0L;
+
+        await Files.ProcessParallelAsync(workItems, (item, _) =>
+        {
+            var (file, targetDir) = item;
+            var folderState = targetFolders[targetDir];
+
+            try
+            {
+                var sourceInfo = new FileInfo(file.Path);
+                var size = sourceInfo.Exists ? sourceInfo.Length : 0;
+                var lastWriteUtcTicks = sourceInfo.Exists ? sourceInfo.LastWriteTimeUtc.Ticks : 0;
+
+                var fileName = folderState.ReserveUniqueFileName(file.SortedName, file.Extension);
+                var destinationPath = Path.Combine(targetDir, fileName);
+
+                File.Move(file.Path, destinationPath);
+
+                if (file.Type == MediaType.Photo)
                 {
-                    continue;
+                    manageVm.RegisterImportedFile(destinationPath, size, lastWriteUtcTicks);
                 }
-                
-                try
+            }
+            catch (IOException ex)
+            {
+                Console.WriteLine(ex);
+            }
+            finally
+            {
+                var dir = Path.GetDirectoryName(file.Path);
+                if (!string.IsNullOrEmpty(dir))
                 {
-                    File.Move(file.Path, Path.Combine(destination, group.Key, $"{file.SortedName}{file.Extension}"));
+                    sourceDirsToCheck[dir] = 0;
                 }
-                catch (IOException eex) when (eex.Message == "Cannot create a file when that file already exists." || eex.Message == $"The file '{Path.Combine(destination, group.Key, $"{file.SortedName}{file.Extension}")}' already exists.")
+            }
+
+            var done = Interlocked.Increment(ref completed);
+            ReportProgressThrottled(ref lastProgressTicks, done, file);
+            return ValueTask.CompletedTask;
+        }, maxDegreeOfParallelism: Math.Clamp(Environment.ProcessorCount / 2, 2, 4));
+
+        // Clean up emptied source directories once at the end (deepest paths first)
+        foreach (var dir in sourceDirsToCheck.Keys.OrderByDescending(d => d.Length))
+        {
+            try
+            {
+                if (Directory.Exists(dir) &&
+                    Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+                        .All(x => x.EndsWith("Thumbs.db", StringComparison.OrdinalIgnoreCase) ||
+                                  x.EndsWith(".DS_Store", StringComparison.OrdinalIgnoreCase)))
                 {
-                    var duplicates = Directory.GetFiles(Path.Combine(destination, group.Key), $"{file.SortedName}*");
-                    try
-                    {
-                        File.Move(file.Path,
-                            Path.Combine(destination, group.Key,
-                                $"{file.SortedName}_{duplicates.Count()}{file.Extension}"));
-                    }
-                    catch (IOException)
-                    {
-                    }
+                    Directory.Delete(dir, true);
                 }
-                catch (IOException ex)
-                {
-                    Console.WriteLine(ex);
-                    // TODO handle file existing already?
-                }
-                finally
-                {
-                    var dir = Path.GetDirectoryName(file.Path);
-                    if (Directory.EnumerateFiles(dir!, "*.*", SearchOption.AllDirectories)
-                        .All(x => x.EndsWith("Thumbs.db", StringComparison.OrdinalIgnoreCase) || x.EndsWith(".DS_Store", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        Directory.Delete(dir, true);
-                    }
-                }
-                
-                Dispatcher.UIThread.Post(() => CompletedFiles++);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
             }
         }
 
-        Dispatcher.UIThread.Post(() => IsImporting = false);
+        manageVm.PersistIndexIfDirty();
+
+        var finalCompleted = completed;
+        Dispatcher.UIThread.Post(() =>
+        {
+            CompletedFiles = finalCompleted;
+            IsImporting = false;
+        });
+    }
+
+    private void ReportProgressThrottled(ref long lastTimestamp, int completedCount, MediaFileViewModel file)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var prev = Interlocked.Read(ref lastTimestamp);
+        if ((now - prev) * 1000 / Stopwatch.Frequency < 75)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref lastTimestamp, now, prev) == prev)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                CurrentFile = file;
+                CompletedFiles = completedCount;
+            });
+        }
     }
 
     private void Restart()

@@ -3,7 +3,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -27,7 +26,7 @@ public class LoadImportViewModel : ViewModelBase
         _import = import ?? throw new ArgumentNullException(nameof(import));
         StopImportCommand = ReactiveCommand.Create(StopImport);
         ConfigureImportCommand = ReactiveCommand.Create(ConfigureImport);
-        Task.Run(() => LoadMedia(SettingsViewModel.Instance.DefaultSourceDirectory));
+        Task.Run(() => LoadMediaAsync(SettingsViewModel.Instance.DefaultSourceDirectory));
     }
 
     public ICommand StopImportCommand { get; }
@@ -59,7 +58,7 @@ public class LoadImportViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _isLoading, value);
     }
 
-    private string _error;
+    private string _error = string.Empty;
 
     public string Error
     {
@@ -67,7 +66,7 @@ public class LoadImportViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _error, value);
     }
 
-    private string _currentFile;
+    private string _currentFile = string.Empty;
 
     public string CurrentFile
     {
@@ -91,73 +90,122 @@ public class LoadImportViewModel : ViewModelBase
         Dispatcher.UIThread.Post(() => _import.ConfigureImportCommand.Execute((Media, ErrorMedia)));
     }
 
-    private void LoadMedia(string sourceDirectory)
+    private async Task LoadMediaAsync(string? sourceDirectory)
     {
-        Media = null;
         _cancellationTokenSource?.Cancel();
         _cancellationTokenSource = new CancellationTokenSource();
         var cancellationToken = _cancellationTokenSource.Token;
 
-        if (!Directory.Exists(sourceDirectory))
+        Dispatcher.UIThread.Post(() => Media = null);
+
+        if (string.IsNullOrWhiteSpace(sourceDirectory) || !Directory.Exists(sourceDirectory))
         {
-            IsLoading = false;
-            Error = "Invalid source directory, please check your settings and try again.";
+            Dispatcher.UIThread.Post(() =>
+            {
+                IsLoading = false;
+                Error = "Invalid source directory, please check your settings and try again.";
+            });
+            return;
         }
+
+        var photosRoot = SettingsViewModel.Instance.DefaultPhotosDirectory;
+        var videosRoot = SettingsViewModel.Instance.DefaultVideosDirectory;
+        var manageVm = ManageViewModel.Instance;
 
         var result = new ConcurrentBag<MediaFileViewModel>();
         var errors = new ConcurrentBag<MediaFileErrorViewModel>();
+        var lastUiUpdateTicks = 0L;
 
-        (string Path, IReadOnlyList<MetadataExtractor.Directory?> Directories)? GetMetaData(string path)
+        var supportedEntries = Files.EnumerateFileEntries(sourceDirectory)
+            .Where(entry => MediaFile.IsSupportedMedia(entry.Path));
+
+        try
+        {
+            await Files.ProcessParallelAsync(supportedEntries, (entry, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+
+                ReportCurrentFileThrottled(ref lastUiUpdateTicks, entry.Path);
+
+                IReadOnlyList<MetadataExtractor.Directory?> directories;
+                try
+                {
+                    directories = ImageMetadataReader.ReadMetadata(entry.Path);
+                }
+                catch (Exception ex)
+                {
+                    if (!ex.Message.Equals("File format could not be determined", StringComparison.OrdinalIgnoreCase))
+                    {
+                        errors.Add(new MediaFileErrorViewModel { Path = entry.Path, Error = ex.Message });
+                    }
+                    return ValueTask.CompletedTask;
+                }
+
+                var mediaFile = new MediaFile(entry.Path, directories);
+                var vm = new MediaFileViewModel(mediaFile);
+
+                var targetRoot = vm.Type switch
+                {
+                    MediaType.Photo => photosRoot,
+                    MediaType.Video => videosRoot,
+                    _ => null
+                };
+
+                var expectedTargetPath = !string.IsNullOrEmpty(targetRoot)
+                    ? Path.Combine(targetRoot, $"{vm.Date.Year}-{vm.Date.Month:00}", vm.SortedName + vm.Extension)
+                    : null;
+
+                vm.IsDuplicate = manageVm.IsDuplicate(vm.Path, entry.Size, expectedTargetPath);
+                result.Add(vm);
+                return ValueTask.CompletedTask;
+            }, cancellationToken: cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        manageVm.PersistIndexIfDirty();
+
+        var loadedMedia = result.ToList();
+        var loadedErrors = errors.ToList();
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            Media = new ObservableCollection<MediaFileViewModel>(loadedMedia);
+            ErrorMedia = new ObservableCollection<MediaFileErrorViewModel>(loadedErrors);
+            CurrentFile = string.Empty;
+            IsLoading = false;
+        });
+
+        // Defer thumbnail decoding until metadata loading completes, with bounded concurrency
+        _ = Task.Run(async () =>
         {
             try
             {
-                var directories = ImageMetadataReader.ReadMetadata(path);
-                return (path, directories);
-            }
-            catch (Exception ex)
-            {
-                if (path.Contains(".DS_Store", StringComparison.OrdinalIgnoreCase) ||
-                    ex.Message.Equals("File format could not be determined", StringComparison.OrdinalIgnoreCase))
+                await Files.ProcessParallelAsync(loadedMedia, async (vm, ct) =>
                 {
-                    return null;
-                }
-
-                errors.Add(new MediaFileErrorViewModel { Path = path, Error = ex.Message });
-                return null;
+                    await vm.LoadThumbnailAsync(ct);
+                }, maxDegreeOfParallelism: Math.Clamp(Environment.ProcessorCount / 2, 2, 4), cancellationToken: cancellationToken);
             }
+            catch (OperationCanceledException)
+            {
+            }
+        }, cancellationToken);
+    }
+
+    private void ReportCurrentFileThrottled(ref long lastTimestamp, string filePath)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var prev = Interlocked.Read(ref lastTimestamp);
+        if ((now - prev) * 1000 / Stopwatch.Frequency < 75)
+        {
+            return;
         }
 
-        Files.TraverseTreeParallelForEach(sourceDirectory, (file) =>
+        if (Interlocked.CompareExchange(ref lastTimestamp, now, prev) == prev)
         {
-            CurrentFile = file;
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            var item = GetMetaData(file);
-            if (item is null)
-            {
-                return;
-            }
-
-            var vm = new MediaFileViewModel(new MediaFile(item.Value.Path, item.Value.Directories));
-            var hash = Files.GetChecksum(vm.Path);
-            vm.IsDuplicate = ManageViewModel.Instance.FileIndex.Any(x =>
-                x.Value.Hash == hash ||
-                x.Value.Path.Equals(
-                    Path.Combine(SettingsViewModel.Instance.DefaultPhotosDirectory,
-                        $"{vm.Date.Year}-{vm.Date.Month:00}", vm.SortedName + vm.Extension),
-                    StringComparison.OrdinalIgnoreCase) || x.Value.Path.Equals(
-                    Path.Combine(SettingsViewModel.Instance.DefaultVideosDirectory,
-                        $"{vm.Date.Year}-{vm.Date.Month:00}", vm.SortedName + vm.Extension),
-                    StringComparison.OrdinalIgnoreCase));
-
-            Task.Run(() => vm.LoadThumbnailAsync(cancellationToken), cancellationToken);
-            result.Add(vm);
-        });
-        Media = new ObservableCollection<MediaFileViewModel>(result.ToList());
-        ErrorMedia = new ObservableCollection<MediaFileErrorViewModel>(errors.ToList());
-        IsLoading = false;
+            Dispatcher.UIThread.Post(() => CurrentFile = filePath);
+        }
     }
 }

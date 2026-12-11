@@ -1,22 +1,147 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Enumeration;
+using System.IO.Hashing;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Jc.MediaImporter.Helpers;
 
+public readonly record struct FileEntry(string Path, long Size, long LastWriteUtcTicks);
+
 public class Files
 {
+    private const int HashBufferSize = 256 * 1024;
+    private const int PartialChunkSize = 64 * 1024;
+
+    internal static int DefaultIoConcurrency => Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
+
     internal static string GetChecksum(string file)
     {
-        using var stream = File.OpenRead(file);
-        using var md5 = MD5.Create();
-        var bytes = md5.ComputeHash(stream);
-        return BitConverter.ToString(bytes).Replace("-", "");
+        var hasher = new XxHash128();
+        var buffer = ArrayPool<byte>.Shared.Rent(HashBufferSize);
+        try
+        {
+            using var stream = new FileStream(
+                file,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: HashBufferSize,
+                FileOptions.SequentialScan);
+
+            int bytesRead;
+            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                hasher.Append(buffer.AsSpan(0, bytesRead));
+            }
+
+            Span<byte> hash = stackalloc byte[16];
+            hasher.GetHashAndReset(hash);
+            return Convert.ToHexString(hash);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    internal static string GetPartialChecksum(string file, long fileSize)
+    {
+        if (fileSize <= PartialChunkSize * 3L)
+        {
+            return GetChecksum(file);
+        }
+
+        var hasher = new XxHash128();
+        Span<byte> sizeBytes = stackalloc byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64LittleEndian(sizeBytes, fileSize);
+        hasher.Append(sizeBytes);
+
+        var buffer = ArrayPool<byte>.Shared.Rent(PartialChunkSize);
+        try
+        {
+            using var handle = File.OpenHandle(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var chunk = buffer.AsSpan(0, PartialChunkSize);
+
+            ReadAndAppend(handle, 0, chunk, hasher);
+            ReadAndAppend(handle, (fileSize / 2) - (PartialChunkSize / 2), chunk, hasher);
+            ReadAndAppend(handle, fileSize - PartialChunkSize, chunk, hasher);
+
+            Span<byte> hash = stackalloc byte[16];
+            hasher.GetHashAndReset(hash);
+            return Convert.ToHexString(hash);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static void ReadAndAppend(Microsoft.Win32.SafeHandles.SafeFileHandle handle, long offset, Span<byte> buffer, XxHash128 hasher)
+    {
+        var totalRead = 0;
+        while (totalRead < buffer.Length)
+        {
+            var read = RandomAccess.Read(handle, buffer.Slice(totalRead), offset + totalRead);
+            if (read == 0)
+            {
+                break;
+            }
+            totalRead += read;
+        }
+
+        if (totalRead > 0)
+        {
+            hasher.Append(buffer.Slice(0, totalRead));
+        }
+    }
+
+    internal static IEnumerable<FileEntry> EnumerateFileEntries(string root)
+    {
+        if (!Directory.Exists(root))
+        {
+            throw new ArgumentException("The given root directory doesn't exist.", nameof(root));
+        }
+
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            ReturnSpecialDirectories = false,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+
+        return new FileSystemEnumerable<FileEntry>(
+            root,
+            (ref FileSystemEntry entry) => new FileEntry(
+                entry.ToFullPath(),
+                entry.Length,
+                entry.LastWriteTimeUtc.UtcTicks),
+            options)
+        {
+            ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory
+        };
+    }
+
+    internal static Task ProcessParallelAsync<T>(
+        IEnumerable<T> source,
+        Func<T, CancellationToken, ValueTask> body,
+        int? maxDegreeOfParallelism = null,
+        CancellationToken cancellationToken = default)
+    {
+        var options = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = maxDegreeOfParallelism ?? DefaultIoConcurrency,
+            CancellationToken = cancellationToken
+        };
+
+        return Parallel.ForEachAsync(source, options, body);
     }
 
     public static IEnumerable<string> EnumerateFiles(string path, string searchPattern, SearchOption searchOpt)
