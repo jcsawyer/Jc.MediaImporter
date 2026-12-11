@@ -2,11 +2,13 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reactive.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Avalonia.Threading;
 using DynamicData;
 using DynamicData.Binding;
 using Jc.MediaImporter.Core;
@@ -22,8 +24,15 @@ namespace Jc.MediaImporter.ViewModels;
 
 public class ManageViewModel : ViewModelBase
 {
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+
     private static ManageViewModel? _instance;
     public static ManageViewModel Instance => _instance ??= new ManageViewModel();
+
+    private readonly object _persistLock = new();
+    private string? _indexedRootPath;
+    private int _isIndexDirty;
 
     private ManageViewModel()
     {
@@ -31,15 +40,16 @@ public class ManageViewModel : ViewModelBase
         settings.WhenPropertyChanged<SettingsViewModel, string>(x => x.DefaultPhotosDirectory)
             .DistinctUntilChanged()
             .Throttle(TimeSpan.FromMilliseconds(50))
-            .Subscribe(new Action<object>(_ => Task.Run(() => Prepare(settings.DefaultPhotosDirectory))));
+            .Subscribe(_ => Task.Run(() => PrepareAndIndexAsync(settings.DefaultPhotosDirectory)));
     }
 
-    private CancellationTokenSource _cancellationTokenSource;
-    public ConcurrentDictionary<string, DirectoryData> FolderIndex = new ConcurrentDictionary<string, DirectoryData>();
-    public ConcurrentDictionary<string, FileData> FileIndex = new ConcurrentDictionary<string, FileData>();
+    private CancellationTokenSource? _cancellationTokenSource;
+    public ConcurrentDictionary<string, FileData> FileIndex = new(PathComparer);
+    private ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _sizeIndex = new();
+    private ConcurrentDictionary<string, byte> _hashIndex = new(StringComparer.OrdinalIgnoreCase);
 
-    private readonly ReadOnlyObservableCollection<MediaFileViewModel> _photos;
-    public ReadOnlyObservableCollection<MediaFileViewModel> Photos => _photos;
+    private readonly ReadOnlyObservableCollection<MediaFileViewModel>? _photos;
+    public ReadOnlyObservableCollection<MediaFileViewModel>? Photos => _photos;
 
     private bool _isPreparing = true;
 
@@ -65,7 +75,7 @@ public class ManageViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _isLoading, value);
     }
 
-    private string _loadingState;
+    private string _loadingState = string.Empty;
 
     public string LoadingState
     {
@@ -108,197 +118,419 @@ public class ManageViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _duplicates, value);
     }
 
-    private void Prepare(string path)
+    private static string GetIndexFilePath(string rootPath)
+    {
+        var sanitized = rootPath.Replace('/', '_').Replace('\\', '_').Replace(':', '_');
+        return Path.Combine(OS.DataDir, "indexes", sanitized, "files.v2.index");
+    }
+
+    private async Task PrepareAndIndexAsync(string? path)
     {
         _cancellationTokenSource?.Cancel();
         _cancellationTokenSource = new CancellationTokenSource();
         var cancellationToken = _cancellationTokenSource.Token;
 
-        if (!Directory.Exists(path))
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
         {
-            // TODO show some kind of error
+            Dispatcher.UIThread.Post(() =>
+            {
+                IsPreparing = false;
+                IsIndexing = false;
+                LoadingState = string.Empty;
+            });
             return;
         }
 
-        IsPreparing = true;
-        var itemCount = 0;
-        LoadingState = $"Preparing to index {itemCount} items...";
+        _indexedRootPath = path;
+        Interlocked.Exchange(ref _isIndexDirty, 0);
 
+        Dispatcher.UIThread.Post(() =>
+        {
+            IsPreparing = true;
+            IsIndexing = false;
+            LoadingState = "Scanning target directory...";
+        });
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew();
+        var indexFile = GetIndexFilePath(path);
+        var loadedIndex = LoadPersistedIndex(indexFile);
+        var newSizeIndex = new ConcurrentDictionary<long, ConcurrentDictionary<string, byte>>();
+        var isDirty = false;
+        var scannedCount = 0;
+        var lastUiUpdateMs = 0L;
+
         try
         {
-            Directory.CreateDirectory(Path.Combine(Native.OS.DataDir, "indexes", path.Replace('/', '_')));
-            if (File.Exists(Path.Combine(OS.DataDir, "indexes", path.Replace('/', '_'), "folders.index")))
-            {
-                using var folderStream =
-                    File.OpenRead(Path.Combine(OS.DataDir, "indexes", path.Replace('/', '_'), "folders.index"));
-                FolderIndex =
-                    MessagePackSerializer.Deserialize<ConcurrentDictionary<string, DirectoryData>>(folderStream);
-            }
-
-            if (File.Exists(Path.Combine(OS.DataDir, "indexes", path.Replace('/', '_'), "files.index")))
-            {
-                using var fileStream =
-                    File.OpenRead(Path.Combine(OS.DataDir, "indexes", path.Replace('/', '_'), "files.index"));
-                FileIndex = MessagePackSerializer.Deserialize<ConcurrentDictionary<string, FileData>>(fileStream);
-            }
-
-            var prePrepared = !FolderIndex.IsEmpty || !FileIndex.IsEmpty;
-
-            Files.TraverseTreeParallelForEach(path, f =>
+            // Single flat OS enumeration pass: retrieves Path, Size, and LastWriteUtcTicks without extra stat() calls
+            foreach (var entry in Files.EnumerateFileEntries(path))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var childCount = Directory.EnumerateFileSystemEntries(f, "*.*",
-                        new EnumerationOptions
+
+                if (loadedIndex.TryGetValue(entry.Path, out var existing) &&
+                    existing.Size == entry.Size &&
+                    existing.LastWriteUtcTicks == entry.LastWriteUtcTicks)
+                {
+                    existing.IsIndexed = true;
+                }
+                else
+                {
+                    loadedIndex[entry.Path] = new FileData
+                    {
+                        Path = entry.Path,
+                        Size = entry.Size,
+                        LastWriteUtcTicks = entry.LastWriteUtcTicks,
+                        IsIndexed = true
+                    };
+                    isDirty = true;
+                }
+
+                var sizeBucket = newSizeIndex.GetOrAdd(entry.Size, _ => new ConcurrentDictionary<string, byte>(PathComparer));
+                sizeBucket[entry.Path] = 0;
+
+                scannedCount++;
+                var elapsed = sw.ElapsedMilliseconds;
+                if (elapsed - lastUiUpdateMs >= 100)
+                {
+                    lastUiUpdateMs = elapsed;
+                    var countSnapshot = scannedCount;
+                    Dispatcher.UIThread.Post(() => LoadingState = $"Scanned {countSnapshot} files...");
+                }
+            }
+
+            foreach (var kvp in loadedIndex)
+            {
+                if (!kvp.Value.IsIndexed)
+                {
+                    loadedIndex.TryRemove(kvp.Key, out _);
+                    isDirty = true;
+                }
+            }
+
+            FileIndex = loadedIndex;
+            _sizeIndex = newSizeIndex;
+
+            // Size-first duplicate detection: only hash files that share a byte size with another file
+            var sizeCollisionCandidates = new List<FileData>();
+            foreach (var bucket in newSizeIndex.Values)
+            {
+                if (bucket.Count > 1)
+                {
+                    foreach (var candidatePath in bucket.Keys)
+                    {
+                        if (loadedIndex.TryGetValue(candidatePath, out var data))
                         {
-                            IgnoreInaccessible = true, ReturnSpecialDirectories = false, RecurseSubdirectories = false
-                        })
-                    .Count();
-
-                LoadingState = $"Preparing to index {itemCount} items...";
-
-                if (FolderIndex.TryGetValue(f, out var dir))
-                {
-                    if (!FolderIndex.TryUpdate(f,
-                            new DirectoryData { Path = f, ChildCount = childCount, IsIndexed = true }, dir))
-                    {
-                        throw new Exception("Failed to update folder index");
+                            sizeCollisionCandidates.Add(data);
+                        }
                     }
-
-                    if (dir.ChildCount == childCount)
-                    {
-                        // It's fair to assume we can skip the files of a directory with the same number of files...
-                        Console.WriteLine("Skipping files for {0}", f);
-                        return (true, childCount);
-                    }
-
-                    // Don't skip the files if the number of files is different
-                    Console.WriteLine("Processing files for {0}", f);
-                    return (false, childCount);
                 }
-
-                if (!FolderIndex.TryAdd(f, new DirectoryData { Path = f, ChildCount = childCount, IsIndexed = true }))
-                {
-                    throw new Exception("Failed to add to folder index");
-                }
-
-                // Don't skip the files if the directory doesn't exist in index 
-                Console.WriteLine("Processing files for {0}", f);
-                return (false, childCount);
-            }, f =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var size = OS.GetFileSize(f);
-
-                if (!FileIndex.TryAdd(f, new FileData { Path = f, Size = size }))
-                {
-                    // TODO : Need to do something here for files that already exist.
-                    Console.WriteLine("Skipping file {0}", f);
-                }
-
-                LoadingState = $"Preparing to index {itemCount} items...";
-            }, ref itemCount, ref itemCount);
-
-            foreach (var deletedDir in FolderIndex.Where(f => !f.Value.IsIndexed))
-            {
-                // Folder was deleted...
-                Console.WriteLine($"Folder {deletedDir.Key} was deleted...");
-                FolderIndex.TryRemove(deletedDir.Key, out _);
             }
 
-            if (prePrepared)
+            var needPartialHash = sizeCollisionCandidates
+                .Where(d => string.IsNullOrEmpty(d.PartialHash))
+                .ToList();
+
+            Dispatcher.UIThread.Post(() =>
             {
                 IsPreparing = false;
                 IsIndexing = true;
+                TotalItems = needPartialHash.Count;
+                IndexedItems = 0;
+                LoadingState = needPartialHash.Count > 0
+                    ? $"Computing fast fingerprints for {needPartialHash.Count} size-matched files..."
+                    : "Checking duplicate index...";
+            });
+
+            if (needPartialHash.Count > 0)
+            {
+                var completed = 0;
+                var lastProgressTicks = Stopwatch.GetTimestamp();
+
+                await Files.ProcessParallelAsync(needPartialHash, (data, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var partialHash = Files.GetPartialChecksum(data.Path, data.Size);
+                        var updated = data with { PartialHash = partialHash, IsIndexed = true };
+                        loadedIndex[data.Path] = updated;
+                        isDirty = true;
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+
+                    var done = Interlocked.Increment(ref completed);
+                    ReportProgressThrottled(ref lastProgressTicks, done, $"Fingerprinting {done}/{needPartialHash.Count}...");
+                    return ValueTask.CompletedTask;
+                }, cancellationToken: cancellationToken);
+
+                Dispatcher.UIThread.Post(() => IndexedItems = completed);
+            }
+
+            // Tier 2: only compute full XxHash128 when (Size, PartialHash) collides
+            var partialCollisionGroups = sizeCollisionCandidates
+                .Select(d => loadedIndex.TryGetValue(d.Path, out var latest) ? latest : d)
+                .Where(d => !string.IsNullOrEmpty(d.PartialHash))
+                .GroupBy(d => (d.Size, d.PartialHash))
+                .Where(g => g.Count() > 1)
+                .SelectMany(g => g)
+                .ToList();
+
+            var needFullHash = partialCollisionGroups
+                .Where(d => string.IsNullOrEmpty(d.Hash))
+                .ToList();
+
+            if (needFullHash.Count > 0)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    TotalItems = needFullHash.Count;
+                    IndexedItems = 0;
+                    LoadingState = $"Verifying {needFullHash.Count} candidate duplicates...";
+                });
+
+                var completed = 0;
+                var lastProgressTicks = Stopwatch.GetTimestamp();
+
+                await Files.ProcessParallelAsync(needFullHash, (data, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var fullHash = Files.GetChecksum(data.Path);
+                        var updated = data with { Hash = fullHash, IsIndexed = true };
+                        loadedIndex[data.Path] = updated;
+                        isDirty = true;
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+
+                    var done = Interlocked.Increment(ref completed);
+                    ReportProgressThrottled(ref lastProgressTicks, done, $"Verifying {done}/{needFullHash.Count}...");
+                    return ValueTask.CompletedTask;
+                }, cancellationToken: cancellationToken);
+
+                Dispatcher.UIThread.Post(() => IndexedItems = completed);
+            }
+
+            var newHashIndex = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            foreach (var data in loadedIndex.Values)
+            {
+                if (!string.IsNullOrEmpty(data.Hash))
+                {
+                    newHashIndex[data.Hash] = 0;
+                }
+            }
+            _hashIndex = newHashIndex;
+
+            if (isDirty)
+            {
+                Interlocked.Exchange(ref _isIndexDirty, 1);
+                PersistIndexIfDirty();
             }
         }
         catch (OperationCanceledException)
         {
             Console.WriteLine("Indexing was cancelled.");
         }
-        finally
+
+        Console.WriteLine("Indexed {0} files in {1}ms", scannedCount, sw.ElapsedMilliseconds);
+
+        Dispatcher.UIThread.Post(() =>
         {
-            using var folderStream =
-                File.OpenWrite(Path.Combine(OS.DataDir, "indexes", path.Replace('/', '_'), "folders.index"));
-            MessagePackSerializer.Serialize(folderStream, FolderIndex);
+            IsPreparing = false;
+            IsIndexing = false;
+            LoadingState = string.Empty;
+        });
 
-            using var fileStream =
-                File.OpenWrite(Path.Combine(OS.DataDir, "indexes", path.Replace('/', '_'), "files.index"));
-            MessagePackSerializer.Serialize(fileStream, FileIndex);
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            Load(cancellationToken);
         }
-
-        Console.WriteLine("Finished in {0}ms", sw.ElapsedMilliseconds);
-
-        IsPreparing = false;
-        LoadingState = string.Empty;
-
-        IsIndexing = true;
-        Index(path, itemCount, cancellationToken);
     }
 
-    private void Index(string path, int total, CancellationToken cancellationToken)
+    public bool IsDuplicate(string sourcePath, long sourceSize, string? expectedTargetPath)
     {
-        TotalItems = total - FolderIndex.Count + FileIndex.Count;
-
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var indexedItems = 0;
-        try
+        if (!string.IsNullOrEmpty(expectedTargetPath) && FileIndex.ContainsKey(expectedTargetPath))
         {
-            Files.TraverseTreeParallelForEach(path, f =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                LoadingState = $"Indexing {f}";
-                return (false, 0);
-            }, f =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
+            return true;
+        }
 
-                var size = OS.GetFileSize(f);
-                if (FileIndex.TryGetValue(f, out var file) && file.Size == size && !string.IsNullOrEmpty(file.Hash))
+        if (!_sizeIndex.TryGetValue(sourceSize, out var sameSizePaths) || sameSizePaths.IsEmpty)
+        {
+            return false;
+        }
+
+        string? sourcePartialHash = null;
+        string? sourceFullHash = null;
+
+        foreach (var targetPath in sameSizePaths.Keys)
+        {
+            if (!FileIndex.TryGetValue(targetPath, out var targetData))
+            {
+                continue;
+            }
+
+            var targetPartial = targetData.PartialHash;
+            if (string.IsNullOrEmpty(targetPartial))
+            {
+                try
                 {
-                    // Skip files that are already indexed and haven't changed size
-                    FileIndex.TryUpdate(f, file with { IsIndexed = true }, file);
-                    return;
+                    targetPartial = Files.GetPartialChecksum(targetData.Path, targetData.Size);
+                    targetData = targetData with { PartialHash = targetPartial, IsIndexed = true };
+                    FileIndex[targetPath] = targetData;
+                    Interlocked.Exchange(ref _isIndexDirty, 1);
                 }
+                catch
+                {
+                    continue;
+                }
+            }
 
-                LoadingState = $"Indexing {f}";
-
-                var hash = Files.GetChecksum(f);
-                FileIndex.AddOrUpdate(f, f => new FileData { Size = size, Hash = hash, IsIndexed = true, Path = f },
-                    (_, d) => d with { Hash = hash, IsIndexed = true });
-
-                IndexedItems = indexedItems;
-            }, ref indexedItems, ref indexedItems);
-
-            foreach (var deletedFile in FileIndex.Where(f => !f.Value.IsIndexed))
+            sourcePartialHash ??= Files.GetPartialChecksum(sourcePath, sourceSize);
+            if (!string.Equals(sourcePartialHash, targetPartial, StringComparison.OrdinalIgnoreCase))
             {
-                // File was deleted...
-                Console.WriteLine($"File {deletedFile.Key} was deleted...");
-                FileIndex.TryRemove(deletedFile.Key, out _);
+                continue;
+            }
+
+            var targetFull = targetData.Hash;
+            if (string.IsNullOrEmpty(targetFull))
+            {
+                try
+                {
+                    targetFull = Files.GetChecksum(targetData.Path);
+                    targetData = targetData with { Hash = targetFull, IsIndexed = true };
+                    FileIndex[targetPath] = targetData;
+                    _hashIndex[targetFull] = 0;
+                    Interlocked.Exchange(ref _isIndexDirty, 1);
+                }
+                catch
+                {
+                    continue;
+                }
+            }
+
+            sourceFullHash ??= Files.GetChecksum(sourcePath);
+            if (string.Equals(sourceFullHash, targetFull, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
             }
         }
-        catch (OperationCanceledException)
+
+        return false;
+    }
+
+    public void RegisterImportedFile(string targetPath, long size, long lastWriteUtcTicks)
+    {
+        var data = new FileData
         {
-            Console.WriteLine("Indexing was cancelled.");
-        }
-        finally
+            Path = targetPath,
+            Size = size,
+            LastWriteUtcTicks = lastWriteUtcTicks,
+            IsIndexed = true
+        };
+
+        FileIndex[targetPath] = data;
+        var bucket = _sizeIndex.GetOrAdd(size, _ => new ConcurrentDictionary<string, byte>(PathComparer));
+        bucket[targetPath] = 0;
+        Interlocked.Exchange(ref _isIndexDirty, 1);
+    }
+
+    public void PersistIndexIfDirty()
+    {
+        var root = _indexedRootPath;
+        if (string.IsNullOrEmpty(root) || Interlocked.Exchange(ref _isIndexDirty, 0) == 0)
         {
-            using var fileStream =
-                File.OpenWrite(Path.Combine(OS.DataDir, "indexes", path.Replace('/', '_'), "files.index"));
-            MessagePackSerializer.Serialize(fileStream, FileIndex);
+            return;
         }
 
-        Console.WriteLine("Finished in {0}ms", sw.ElapsedMilliseconds);
-        IsIndexing = false;
+        var indexFile = GetIndexFilePath(root);
+        lock (_persistLock)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(indexFile);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
 
-        Load(cancellationToken);
+                var tempFile = indexFile + ".tmp";
+                var snapshot = FileIndex.Values.ToList();
+                using (var stream = File.Create(tempFile))
+                {
+                    MessagePackSerializer.Serialize(stream, snapshot);
+                }
+                File.Move(tempFile, indexFile, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Failed to persist index: {ex.Message}");
+            }
+        }
+    }
+
+    private static ConcurrentDictionary<string, FileData> LoadPersistedIndex(string indexFile)
+    {
+        var result = new ConcurrentDictionary<string, FileData>(PathComparer);
+        if (!File.Exists(indexFile))
+        {
+            return result;
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(indexFile);
+            var items = MessagePackSerializer.Deserialize<List<FileData>>(stream);
+            if (items is not null)
+            {
+                foreach (var item in items)
+                {
+                    if (!string.IsNullOrEmpty(item.Path))
+                    {
+                        item.IsIndexed = false;
+                        result[item.Path] = item;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Failed to load index, rebuilding: {ex.Message}");
+        }
+
+        return result;
+    }
+
+    private void ReportProgressThrottled(ref long lastTimestamp, int completedCount, string stateText)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var prev = Interlocked.Read(ref lastTimestamp);
+        if ((now - prev) * 1000 / Stopwatch.Frequency < 100)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref lastTimestamp, now, prev) == prev)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                IndexedItems = completedCount;
+                LoadingState = stateText;
+            });
+        }
     }
 
     private void Load(CancellationToken cancellationToken)
     {
-        IsLoading = true;
+        Dispatcher.UIThread.Post(() => IsLoading = true);
         var result = new ConcurrentBag<MediaFileViewModel>();
         var errors = new ConcurrentBag<MediaFileErrorViewModel>();
 
@@ -329,8 +561,6 @@ public class ManageViewModel : ViewModelBase
                 return;
             }
 
-            LoadingState = $"Loading {file}";
-
             var item = GetMetaData(file);
             if (item is null)
             {
@@ -342,39 +572,40 @@ public class ManageViewModel : ViewModelBase
             result.Add(vm);
         });
 
-        LoadingState = string.Empty;
-        IsLoading = false;
+        var mediaList = result.ToList();
+        var dupes = FileIndex
+            .Where(x => !string.IsNullOrEmpty(x.Value.Hash))
+            .GroupBy(x => x.Value.Hash!)
+            .Where(x => x.Count() > 1)
+            .SelectMany(x => x)
+            .ToDictionary(x => x.Key, x => x.Value, PathComparer);
 
-        Media = new ObservableCollection<MediaFileViewModel>(result.ToList());
-
-        var dupes = FileIndex.GroupBy(x => x.Value.Hash).Where(x => x.Count() > 1).SelectMany(x => x)
-            .ToDictionary();
-        Duplicates = new SortedObservableCollection<MediaFileViewModel>(new List<MediaFileViewModel>())
+        Dispatcher.UIThread.Post(() =>
         {
-            SortingSelector = x => x.SortedName,
-            Descending = true,
-        };
-        Duplicates.AddRange(Media.Where(x => dupes.ContainsKey(x.Path)));
-    }
-
-    [MessagePackObject]
-    public record DirectoryData
-    {
-        [Key(0)] public string Path { get; init; }
-
-        [Key(1)] public int ChildCount { get; init; }
-
-        [IgnoreMember] public bool IsIndexed { get; set; }
+            LoadingState = string.Empty;
+            IsLoading = false;
+            Media = new ObservableCollection<MediaFileViewModel>(mediaList);
+            Duplicates = new SortedObservableCollection<MediaFileViewModel>(new List<MediaFileViewModel>())
+            {
+                SortingSelector = x => x.SortedName,
+                Descending = true,
+            };
+            Duplicates.AddRange(Media.Where(x => dupes.ContainsKey(x.Path)));
+        });
     }
 
     [MessagePackObject]
     public record FileData
     {
-        [Key(0)] public string Path { get; init; }
+        [Key(0)] public required string Path { get; init; }
 
         [Key(1)] public long Size { get; init; }
 
-        [Key(2)] public string Hash { get; init; }
+        [Key(2)] public string? Hash { get; init; }
+
+        [Key(3)] public long LastWriteUtcTicks { get; init; }
+
+        [Key(4)] public string? PartialHash { get; init; }
 
         [IgnoreMember] public bool IsIndexed { get; set; }
     }
