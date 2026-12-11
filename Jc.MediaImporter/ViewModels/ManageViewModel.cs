@@ -13,7 +13,6 @@ using DynamicData;
 using DynamicData.Binding;
 using Jc.MediaImporter.Core;
 using Jc.MediaImporter.Helpers;
-using Jc.MediaImporter.Models;
 using Jc.MediaImporter.Native;
 using MessagePack;
 using MetadataExtractor;
@@ -99,6 +98,14 @@ public class ManageViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _indexedItems, value);
     }
 
+    private int _totalIndexedFiles;
+
+    public int TotalIndexedFiles
+    {
+        get => _totalIndexedFiles;
+        set => this.RaiseAndSetIfChanged(ref _totalIndexedFiles, value);
+    }
+
     private SourceCache<MediaFileViewModel, string> _mediaCache =
         new SourceCache<MediaFileViewModel, string>(x => x.Path);
 
@@ -110,9 +117,9 @@ public class ManageViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _media, value);
     }
 
-    private SortedObservableCollection<MediaFileViewModel>? _duplicates;
+    private ObservableCollection<MediaFileViewModel>? _duplicates;
 
-    public SortedObservableCollection<MediaFileViewModel>? Duplicates
+    public ObservableCollection<MediaFileViewModel>? Duplicates
     {
         get => _duplicates;
         set => this.RaiseAndSetIfChanged(ref _duplicates, value);
@@ -343,8 +350,10 @@ public class ManageViewModel : ViewModelBase
 
         Console.WriteLine("Indexed {0} files in {1}ms", scannedCount, sw.ElapsedMilliseconds);
 
+        var totalCount = FileIndex.Count;
         Dispatcher.UIThread.Post(() =>
         {
+            TotalIndexedFiles = totalCount;
             IsPreparing = false;
             IsIndexing = false;
             LoadingState = string.Empty;
@@ -352,7 +361,7 @@ public class ManageViewModel : ViewModelBase
 
         if (!cancellationToken.IsCancellationRequested)
         {
-            Load(cancellationToken);
+            await LoadDuplicatesAsync(cancellationToken);
         }
     }
 
@@ -441,6 +450,8 @@ public class ManageViewModel : ViewModelBase
         var bucket = _sizeIndex.GetOrAdd(size, _ => new ConcurrentDictionary<string, byte>(PathComparer));
         bucket[targetPath] = 0;
         Interlocked.Exchange(ref _isIndexDirty, 1);
+        var newCount = FileIndex.Count;
+        Dispatcher.UIThread.Post(() => TotalIndexedFiles = newCount);
     }
 
     public void PersistIndexIfDirty()
@@ -528,70 +539,82 @@ public class ManageViewModel : ViewModelBase
         }
     }
 
-    private void Load(CancellationToken cancellationToken)
+    private async Task LoadDuplicatesAsync(CancellationToken cancellationToken)
     {
-        Dispatcher.UIThread.Post(() => IsLoading = true);
-        var result = new ConcurrentBag<MediaFileViewModel>();
-        var errors = new ConcurrentBag<MediaFileErrorViewModel>();
+        var duplicatePaths = FileIndex
+            .Where(x => !string.IsNullOrEmpty(x.Value.Hash))
+            .GroupBy(x => x.Value.Hash!, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1)
+            .SelectMany(g => g.Select(x => x.Key))
+            .Where(MediaFile.IsSupportedMedia)
+            .ToList();
 
-        (string Path, IReadOnlyList<MetadataExtractor.Directory?> Directories)? GetMetaData(string path)
+        if (duplicatePaths.Count == 0)
         {
-            try
+            Dispatcher.UIThread.Post(() =>
             {
-                var directories = ImageMetadataReader.ReadMetadata(path);
-                return (path, directories);
-            }
-            catch (Exception ex)
-            {
-                if (path.Contains(".DS_Store", StringComparison.OrdinalIgnoreCase) ||
-                    ex.Message.Equals("File format could not be determined", StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-
-                errors.Add(new MediaFileErrorViewModel { Path = path, Error = ex.Message });
-                return null;
-            }
+                LoadingState = string.Empty;
+                IsLoading = false;
+                Duplicates = new ObservableCollection<MediaFileViewModel>();
+            });
+            return;
         }
 
-        Files.TraverseTreeParallelForEach(FileIndex.Keys.ToList(), file =>
+        Dispatcher.UIThread.Post(() =>
         {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            var item = GetMetaData(file);
-            if (item is null)
-            {
-                return;
-            }
-
-            var vm = new MediaFileViewModel(new MediaFile(item.Value.Path, item.Value.Directories));
-            Task.Run(() => vm.LoadThumbnailAsync(cancellationToken), cancellationToken);
-            result.Add(vm);
+            IsLoading = true;
+            LoadingState = $"Loading {duplicatePaths.Count} duplicate items...";
         });
 
-        var mediaList = result.ToList();
-        var dupes = FileIndex
-            .Where(x => !string.IsNullOrEmpty(x.Value.Hash))
-            .GroupBy(x => x.Value.Hash!)
-            .Where(x => x.Count() > 1)
-            .SelectMany(x => x)
-            .ToDictionary(x => x.Key, x => x.Value, PathComparer);
+        var result = new ConcurrentBag<MediaFileViewModel>();
+
+        try
+        {
+            await Files.ProcessParallelAsync(duplicatePaths, (file, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+
+                try
+                {
+                    var directories = ImageMetadataReader.ReadMetadata(file);
+                    result.Add(new MediaFileViewModel(new MediaFile(file, directories)));
+                }
+                catch
+                {
+                }
+
+                return ValueTask.CompletedTask;
+            }, cancellationToken: cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        var sortedDuplicates = result
+            .OrderByDescending(x => x.SortedName, StringComparer.Ordinal)
+            .ToList();
 
         Dispatcher.UIThread.Post(() =>
         {
             LoadingState = string.Empty;
             IsLoading = false;
-            Media = new ObservableCollection<MediaFileViewModel>(mediaList);
-            Duplicates = new SortedObservableCollection<MediaFileViewModel>(new List<MediaFileViewModel>())
-            {
-                SortingSelector = x => x.SortedName,
-                Descending = true,
-            };
-            Duplicates.AddRange(Media.Where(x => dupes.ContainsKey(x.Path)));
+            Duplicates = new ObservableCollection<MediaFileViewModel>(sortedDuplicates);
         });
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Files.ProcessParallelAsync(sortedDuplicates, async (vm, ct) =>
+                {
+                    await vm.LoadThumbnailAsync(ct);
+                }, maxDegreeOfParallelism: Math.Clamp(Environment.ProcessorCount / 2, 2, 4), cancellationToken: cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, cancellationToken);
     }
 
     [MessagePackObject]

@@ -49,7 +49,7 @@
             </ui:CommandBar>
             <TabControl Margin="5" Height="500">
                 <TabItem Header="Summary">
-                    <TextBlock Margin="5" Text="{Binding Media.Count, StringFormat='{}{0} files processed'}">
+                    <TextBlock Margin="5" Text="{Binding TotalIndexedFiles, StringFormat='{}{0} files processed'}">
                     </TextBlock>
                 </TabItem>
                 <TabItem Header="Duplicates">
