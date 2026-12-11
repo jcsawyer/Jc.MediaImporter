@@ -14,8 +14,8 @@
                     <TextBlock VerticalAlignment="Center" Margin="2,0">
                         <TextBlock.Text>
                             <MultiBinding StringFormat="{}{0} Images / {1} Videos selected ">
-                                <Binding Path="#Photos.SelectedItems.Count" FallbackValue="0" />
-                                <Binding Path="#Videos.SelectedItems.Count" FallbackValue="0" />
+                                <Binding Path="SelectedPhotosCount" FallbackValue="0" />
+                                <Binding Path="SelectedVideosCount" FallbackValue="0" />
                             </MultiBinding>
                         </TextBlock.Text>
                     </TextBlock>

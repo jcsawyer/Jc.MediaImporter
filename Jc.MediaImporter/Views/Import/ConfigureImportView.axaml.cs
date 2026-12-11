@@ -1,13 +1,15 @@
 using System;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Avalonia.Threading;
 using FluentAvalonia.UI.Controls;
+using Jc.MediaImporter.ViewModels.Import;
 
 namespace Jc.MediaImporter.Views.Import;
 
 public partial class ConfigureImportView : UserControl
 {
+    private bool _isUpdatingSelectAll;
+
     public ConfigureImportView()
     {
         InitializeComponent();
@@ -16,12 +18,26 @@ public partial class ConfigureImportView : UserControl
     protected void UpdateSelectAll()
     {
         var selectAll = this.FindControl<CommandBarToggleButton>("SelectAll");
-        var photos = this.FindControl<ListBox>("Photos");
-        var videos = this.FindControl<ListBox>("Videos");
+        if (selectAll is null || DataContext is not ConfigureImportViewModel vm)
+        {
+            return;
+        }
 
-        selectAll.IsChecked = photos.SelectedItems.Count == photos.Items.Count &&
-                              videos.SelectedItems.Count == videos.Items.Count;
-        selectAll.Label = selectAll.IsChecked ?? false ? "Deselect All" : "Select All";
+        var totalItems = vm.Photos.Count + vm.Videos.Count;
+        var allSelected = totalItems > 0 &&
+                          vm.SelectedPhotosCount == vm.Photos.Count &&
+                          vm.SelectedVideosCount == vm.Videos.Count;
+
+        _isUpdatingSelectAll = true;
+        try
+        {
+            selectAll.IsChecked = allSelected;
+            selectAll.Label = allSelected ? "Deselect All" : "Select All";
+        }
+        finally
+        {
+            _isUpdatingSelectAll = false;
+        }
     }
 
     private void Photos_OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -46,24 +62,29 @@ public partial class ConfigureImportView : UserControl
 
     private void SelectAll_OnIsCheckedChanged(object? sender, RoutedEventArgs e)
     {
-        if (sender is CommandBarToggleButton selectAll)
+        if (_isUpdatingSelectAll || sender is not CommandBarToggleButton selectAll ||
+            DataContext is not ConfigureImportViewModel vm)
         {
-            var photos = this.FindControl<ListBox>("Photos");
-            var videos = this.FindControl<ListBox>("Videos");
+            return;
+        }
 
-            Dispatcher.UIThread.Post(() =>
+        _isUpdatingSelectAll = true;
+        try
+        {
+            if (selectAll.IsChecked == true)
             {
-                if (selectAll.IsChecked == true)
-                {
-                    videos.SelectAll();
-                    photos.SelectAll();
-                }
-                else
-                {
-                    videos.SelectedItems.Clear();
-                    photos.SelectedItems.Clear();
-                }
-            });
+                vm.SelectAll();
+                selectAll.Label = "Deselect All";
+            }
+            else
+            {
+                vm.DeselectAll();
+                selectAll.Label = "Select All";
+            }
+        }
+        finally
+        {
+            _isUpdatingSelectAll = false;
         }
     }
 }
