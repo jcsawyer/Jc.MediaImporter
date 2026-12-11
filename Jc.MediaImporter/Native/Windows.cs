@@ -42,8 +42,7 @@ internal class Windows : OS.IBackend
 
     public long GetFileSize(string path)
     {
-        // TODO
-        throw new NotImplementedException();
+        return new FileInfo(path).Length;
     }
     
     public void OpenInFileManager(string path, bool select)
